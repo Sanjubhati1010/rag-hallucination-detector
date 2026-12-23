@@ -17,6 +17,13 @@ Flags sentences in a RAG answer that are not supported by the retrieved text.
 
 Full test set (19,019 sentences): precision 0.339, recall 0.540, F1 0.417
 
+![Baseline vs fine-tuned model](results.png)
+
+## Demo
+![Demo](demo.png)
+
+Note: in this example the model misses the unsupported "free cafe" sentence.
+
 ## Limitations
 - Misses about 46% of hallucinated sentences
 - About two in three flags are false alarms
