@@ -22,7 +22,7 @@ Full test set (19,019 sentences): precision 0.339, recall 0.540, F1 0.417
 ## Demo
 ![Demo](demo.png)
 
-Note: in this example the model misses the unsupported "free cafe" sentence.
+Note: the model flags the wrong opening hours but misses the changed book limit (three vs twenty).
 
 ## Limitations
 - Misses about 46% of hallucinated sentences
