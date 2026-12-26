@@ -1,3 +1,5 @@
 
 detector_v2/
 .venv/
+
+__pycache__/
