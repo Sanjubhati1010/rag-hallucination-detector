@@ -1,5 +1,6 @@
 import csv
 import html
+import io
 import os
 import re
 import tempfile
@@ -8,6 +9,9 @@ from pathlib import Path
 import gradio as gr
 import torch
 from nltk.tokenize import PunktSentenceTokenizer
+from pypdf import PdfReader
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics.pairwise import cosine_similarity
 from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
 from checks import find_mismatched_numbers
@@ -23,6 +27,13 @@ THRESHOLD = 0.52
 device = "cuda" if torch.cuda.is_available() or os.getenv("SPACES_ZERO_GPU") else "cpu"
 tok = AutoTokenizer.from_pretrained(MODEL)
 model = AutoModelForSequenceClassification.from_pretrained(MODEL).to(device).eval()
+
+MAX_DOC_BYTES = 10 * 1024 * 1024
+MAX_DOC_CHARS = 500_000
+MAX_PDF_PAGES = 200
+MAX_BATCH_BYTES = 5 * 1024 * 1024
+MAX_BATCH_ROWS = 100
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 
 _STOPWORDS = {
     "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "has",
@@ -92,6 +103,26 @@ EMPTY_HTML = (
     "</div>"
 )
 
+DOC_EMPTY_HTML = (
+    "<div class='gc-state-box' role='status'>"
+    f"<div class='gc-state-head'><span class='gc-state-icon'>{_ICONS['doc']}</span>"
+    "<p class='gc-state-title'>Ready to check a document</p></div>"
+    "<p class='gc-state-desc'>Upload a text-based PDF or TXT file, enter a question and AI answer, "
+    "then select <strong>Check document</strong>. GroundCheck will split the file into chunks, "
+    "retrieve the top 3 passages with TF-IDF, and check the answer against them.</p>"
+    "</div>"
+)
+
+BATCH_EMPTY_HTML = (
+    "<div class='gc-state-box' role='status'>"
+    f"<div class='gc-state-head'><span class='gc-state-icon'>{_ICONS['list']}</span>"
+    "<p class='gc-state-title'>Ready for batch review</p></div>"
+    "<p class='gc-state-desc'>Upload a UTF-8 CSV file with columns <code>question</code>, "
+    "<code>passages</code>, and <code>answer</code> (up to 100 rows), then select "
+    "<strong>Run batch check</strong>.</p>"
+    "</div>"
+)
+
 LOADING_HTML = (
     "<div class='gc-state-box' role='status' aria-live='polite'>"
     "<div class='gc-loading-row'>"
@@ -104,6 +135,40 @@ LOADING_HTML = (
     "</div>"
 )
 
+DOC_LOADING_HTML = (
+    "<div class='gc-state-box' role='status' aria-live='polite'>"
+    "<div class='gc-loading-row'>"
+    "<span class='gc-spinner' aria-hidden='true'></span>"
+    "<div>"
+    "<p class='gc-state-title'>Reading document and checking answer…</p>"
+    "<p class='gc-state-desc'>Splitting text into chunks, picking top 3 with TF-IDF, and scoring each sentence.</p>"
+    "</div>"
+    "</div>"
+    "</div>"
+)
+
+BATCH_LOADING_HTML = (
+    "<div class='gc-state-box' role='status' aria-live='polite'>"
+    "<div class='gc-loading-row'>"
+    "<span class='gc-spinner' aria-hidden='true'></span>"
+    "<div>"
+    "<p class='gc-state-title'>Running batch check…</p>"
+    "<p class='gc-state-desc'>Checking all rows in your CSV and preparing the downloadable summary.</p>"
+    "</div>"
+    "</div>"
+    "</div>"
+)
+
+
+def _error_html(title, message):
+    return (
+        "<div class='gc-state-box gc-state-error' role='alert'>"
+        f"<div class='gc-state-head'><span class='gc-state-icon'>{_ICONS['alert']}</span>"
+        f"<p class='gc-state-title'>{html.escape(title)}</p></div>"
+        f"<p class='gc-state-desc'>{html.escape(message)}</p>"
+        "</div>"
+    )
+
 
 def _missing_fields_html(question, document, answer):
     missing = []
@@ -113,14 +178,18 @@ def _missing_fields_html(question, document, answer):
         missing.append("Source passages")
     if not (answer or "").strip():
         missing.append("AI answer")
-    fields = html.escape(", ".join(missing))
-    return (
-        "<div class='gc-state-box gc-state-error' role='alert'>"
-        f"<div class='gc-state-head'><span class='gc-state-icon'>{_ICONS['alert']}</span>"
-        "<p class='gc-state-title'>Missing required input</p></div>"
-        f"<p class='gc-state-desc'>Please fill in: <strong>{fields}</strong>, then run the check again.</p>"
-        "</div>"
+    return _error_html(
+        "Missing required input",
+        f"Please fill in: {', '.join(missing)}, then run the check again.",
     )
+
+
+def _csv_safe(value):
+    """Neutralize spreadsheet formula injection by prefixing risky leading characters."""
+    text = "" if value is None else str(value)
+    if text and (text[0] in _FORMULA_PREFIXES or text.lstrip()[:1] in ("=", "+", "-", "@")):
+        return "'" + text
+    return text
 
 
 def _content_words(text):
@@ -185,27 +254,52 @@ def highlight_numbers_in_sentence(sentence, mismatches):
     return "".join(out)
 
 
-def _write_csv_report(rows):
+def _write_csv(headers, rows, prefix):
     tmp = tempfile.NamedTemporaryFile(
         mode="w",
         suffix=".csv",
-        prefix="groundcheck_report_",
+        prefix=prefix,
         delete=False,
         newline="",
         encoding="utf-8",
     )
     with tmp:
         writer = csv.writer(tmp)
-        writer.writerow([
+        writer.writerow(headers)
+        for row in rows:
+            writer.writerow([_csv_safe(cell) for cell in row])
+    return tmp.name
+
+
+def _write_csv_report(rows):
+    return _write_csv(
+        [
             "sentence_index",
             "sentence",
             "status",
             "risk_score",
             "number_mismatches",
             "closest_text_in_source",
-        ])
-        writer.writerows(rows)
-    return tmp.name
+        ],
+        rows,
+        "groundcheck_report_",
+    )
+
+
+def _score_sentences(question, document, answer):
+    """Score every sentence in `answer` against `document` with the unchanged model and number check."""
+    context = build_context(question, document)
+    results = []
+    for s, e in PunktSentenceTokenizer().span_tokenize(answer):
+        sentence = answer[s:e]
+        x = tok(context, sentence, truncation="only_first",
+                max_length=2048, return_tensors="pt").to(device)
+        with torch.no_grad():
+            p = model(**x).logits.softmax(-1)[0, 1].item()
+        bad = p > THRESHOLD
+        mismatches = find_mismatched_numbers(sentence, document)
+        results.append((sentence, p, bad, mismatches))
+    return results
 
 
 def show_loading(question, document, answer):
@@ -218,21 +312,14 @@ def _analyze(question, document, answer):
     if not ((question or "").strip() and (document or "").strip() and (answer or "").strip()):
         return _missing_fields_html(question, document, answer), None
 
-    context = build_context(question, document)
     source_sents = _source_sentences(document)
+    scored = _score_sentences(question, document, answer)
     marked, cards, csv_rows = [], [], []
     flagged = 0
     mismatch_sentences = 0
 
-    for idx, (s, e) in enumerate(PunktSentenceTokenizer().span_tokenize(answer), 1):
-        sentence = answer[s:e]
-        x = tok(context, sentence, truncation="only_first",
-                max_length=2048, return_tensors="pt").to(device)
-        with torch.no_grad():
-            p = model(**x).logits.softmax(-1)[0, 1].item()
-        bad = p > THRESHOLD
+    for idx, (sentence, p, bad, mismatches) in enumerate(scored, 1):
         flagged += int(bad)
-        mismatches = find_mismatched_numbers(sentence, document)
         if mismatches:
             mismatch_sentences += 1
 
@@ -344,6 +431,386 @@ def run_check(question, document, answer):
     return report_html, gr.DownloadButton(value=None, visible=False)
 
 
+# --- Document tab helpers ---
+
+def extract_document_text(file_path):
+    """Extract text from a PDF or TXT file with clear errors for empty, scanned, large, or invalid files."""
+    if not file_path:
+        return None, "Please upload a PDF or TXT file."
+    path = Path(file_path)
+    if not path.is_file():
+        return None, "The uploaded file could not be found."
+
+    suffix = path.suffix.lower()
+    if suffix not in (".pdf", ".txt"):
+        return None, "Unsupported file type. Please upload a .pdf or .txt file."
+
+    size = path.stat().st_size
+    if size == 0:
+        return None, "The uploaded file is empty."
+    if size > MAX_DOC_BYTES:
+        return None, "File is too large (limit: 10 MB). Please upload a smaller PDF or TXT file."
+
+    if suffix == ".txt":
+        raw = path.read_bytes()
+        if b"\x00" in raw:
+            return None, "Invalid TXT file: binary content detected. Please upload a UTF-8 plain text file."
+        try:
+            text = raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            return None, "Invalid TXT file: could not decode as UTF-8 text."
+        if not text.strip():
+            return None, "The uploaded TXT file is empty."
+    else:
+        try:
+            reader = PdfReader(str(path))
+            if reader.is_encrypted and not reader.decrypt(""):
+                return None, "This PDF is password-protected. Please upload an unencrypted PDF."
+            if len(reader.pages) == 0:
+                return None, "The uploaded PDF has no pages."
+            if len(reader.pages) > MAX_PDF_PAGES:
+                return None, f"PDF is too large (limit: {MAX_PDF_PAGES} pages). Please upload a shorter PDF."
+            page_texts = [page.extract_text() or "" for page in reader.pages]
+        except Exception:
+            return None, "Invalid or corrupted PDF file. Please upload a readable PDF."
+
+        text = "\n\n".join(p.strip() for p in page_texts if p and p.strip())
+        if len(re.sub(r"\s+", "", text)) < 20:
+            return (
+                None,
+                "No readable text was found in this PDF. It appears to be empty or a scanned image PDF (OCR is not supported).",
+            )
+
+    if len(text) > MAX_DOC_CHARS:
+        return None, f"Document text is too large (limit: {MAX_DOC_CHARS:,} characters). Please upload a shorter file."
+    return text, None
+
+
+def _split_long_piece(piece, max_chars):
+    words = piece.split()
+    out, cur = [], []
+    cur_len = 0
+    for w in words:
+        add_len = len(w) + (1 if cur else 0)
+        if cur and cur_len + add_len > max_chars:
+            out.append(" ".join(cur))
+            cur = [w]
+            cur_len = len(w)
+        else:
+            cur.append(w)
+            cur_len += add_len
+    if cur:
+        out.append(" ".join(cur))
+    return out
+
+
+def chunk_text(text, max_chars=700):
+    """Split document text into readable chunks on paragraph and sentence boundaries."""
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    paragraphs = [p.strip() for p in re.split(r"\n\s*\n", normalized) if p.strip()]
+    sent_tok = PunktSentenceTokenizer()
+
+    chunks = []
+    buf = ""
+    for para in paragraphs:
+        sents = [para[s:e].strip() for s, e in sent_tok.span_tokenize(para) if para[s:e].strip()]
+        for sent in sents:
+            pieces = _split_long_piece(sent, max_chars) if len(sent) > max_chars else [sent]
+            for piece in pieces:
+                candidate = f"{buf} {piece}".strip() if buf else piece
+                if len(candidate) <= max_chars:
+                    buf = candidate
+                else:
+                    if buf:
+                        chunks.append(buf)
+                    buf = piece
+        if buf:
+            chunks.append(buf)
+            buf = ""
+    if buf:
+        chunks.append(buf)
+    return chunks
+
+
+def select_top_chunks_tfidf(chunks, query_text, top_k=3):
+    """Rank chunks using TF-IDF cosine similarity and return top_k `(1-based index, text, score)`."""
+    if not chunks:
+        return []
+    k = min(top_k, len(chunks))
+    corpus = chunks + [query_text]
+    sims = None
+    for kwargs in (
+        {"stop_words": "english"},
+        {"token_pattern": r"(?u)\b\w+\b"},
+    ):
+        try:
+            mat = TfidfVectorizer(**kwargs).fit_transform(corpus)
+            sims = cosine_similarity(mat[-1], mat[:-1])[0]
+            break
+        except ValueError:
+            continue
+    if sims is None:
+        return [(i + 1, chunks[i], 0.0) for i in range(k)]
+
+    ranked = sorted(
+        [(i + 1, chunks[i], float(sims[i])) for i in range(len(chunks))],
+        key=lambda item: (-item[2], item[0]),
+    )
+    return ranked[:k]
+
+
+def show_doc_loading(file_path, question, answer):
+    if not file_path or not (question or "").strip() or not (answer or "").strip():
+        return gr.update(), gr.update(), gr.DownloadButton(value=None, visible=False)
+    return "", DOC_LOADING_HTML, gr.DownloadButton(value=None, visible=False)
+
+
+@gpu
+def run_document_check(file_path, question, answer):
+    text, err = extract_document_text(file_path)
+    if err:
+        return "", _error_html("Document error", err), gr.DownloadButton(value=None, visible=False)
+
+    missing = []
+    if not (question or "").strip():
+        missing.append("Question")
+    if not (answer or "").strip():
+        missing.append("AI answer")
+    if missing:
+        return (
+            "",
+            _error_html("Missing required input", f"Please fill in: {', '.join(missing)}, then run the check again."),
+            gr.DownloadButton(value=None, visible=False),
+        )
+
+    chunks = chunk_text(text)
+    if not chunks:
+        return "", _error_html("Document error", "No usable text chunks were found in the uploaded file."), gr.DownloadButton(value=None, visible=False)
+
+    top_chunks = select_top_chunks_tfidf(chunks, f"{question.strip()} {answer.strip()}", top_k=3)
+    top_doc = "\n\n".join(chunk for _, chunk, _ in top_chunks)
+
+    chunk_items = []
+    for rank, (orig_idx, chunk_body, score) in enumerate(top_chunks, 1):
+        chunk_items.append(
+            "<div class='gc-chunk-item'>"
+            f"<div class='gc-chunk-meta'><span>Passage {rank} (chunk {orig_idx} of {len(chunks)})</span>"
+            f"<span class='gc-chunk-score'>TF-IDF {score:.3f}</span></div>"
+            f"<p class='gc-chunk-text'>{html.escape(chunk_body)}</p>"
+            "</div>"
+        )
+    chunks_html = (
+        "<div class='gc-chunks-box'>"
+        "<div class='gc-section-head'>"
+        f"<h4 class='gc-section-title'>{_ICONS['search']} Top {len(top_chunks)} TF-IDF passages selected</h4>"
+        "</div>"
+        f"<div class='gc-chunk-list'>{''.join(chunk_items)}</div>"
+        "</div>"
+    )
+
+    report_html, csv_path = _analyze(question, top_doc, answer)
+    dl_update = gr.DownloadButton(value=csv_path, visible=True) if csv_path else gr.DownloadButton(value=None, visible=False)
+    return chunks_html, report_html, dl_update
+
+
+# --- Batch tab helpers ---
+
+def parse_batch_csv(file_path):
+    """Validate and parse a CSV file containing `question`, `passages`, and `answer` (max 100 rows)."""
+    if not file_path:
+        return None, "Please upload a CSV file."
+    path = Path(file_path)
+    if not path.is_file():
+        return None, "The uploaded file could not be found."
+    if path.suffix.lower() != ".csv":
+        return None, "Unsupported file type. Please upload a .csv file."
+
+    size = path.stat().st_size
+    if size == 0:
+        return None, "The uploaded CSV file is empty."
+    if size > MAX_BATCH_BYTES:
+        return None, "CSV file is too large (limit: 5 MB)."
+
+    raw = path.read_bytes()
+    if b"\x00" in raw:
+        return None, "Invalid CSV file: binary content detected. Please upload a UTF-8 CSV file."
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return None, "Invalid CSV file: could not decode as UTF-8 text."
+
+    if not text.strip():
+        return None, "The uploaded CSV file is empty."
+
+    try:
+        reader = csv.DictReader(io.StringIO(text, newline=""))
+        fieldnames = reader.fieldnames
+        if not fieldnames:
+            return None, "The CSV file has no header row."
+
+        col_map = {}
+        for col in fieldnames:
+            if col is not None:
+                norm = col.strip().lower()
+                if norm not in col_map:
+                    col_map[norm] = col
+
+        required = ("question", "passages", "answer")
+        missing_cols = [c for c in required if c not in col_map]
+        if missing_cols:
+            return (
+                None,
+                f"Missing required column(s): {', '.join(missing_cols)}. Required columns: question, passages, answer.",
+            )
+
+        rows = []
+        for row in reader:
+            if len(rows) >= MAX_BATCH_ROWS:
+                return None, f"Too many rows in CSV. Maximum allowed is {MAX_BATCH_ROWS} rows."
+            rows.append({
+                "question": (row.get(col_map["question"]) or ""),
+                "passages": (row.get(col_map["passages"]) or ""),
+                "answer": (row.get(col_map["answer"]) or ""),
+            })
+    except csv.Error:
+        return None, "Invalid CSV format. Could not parse rows."
+
+    if not rows:
+        return None, "The CSV file contains headers but no data rows."
+    return rows, None
+
+
+def _truncate(text, limit=85):
+    clean = " ".join(text.split())
+    return clean if len(clean) <= limit else clean[: limit - 1] + "…"
+
+
+def show_batch_loading(file_path):
+    if not file_path:
+        return gr.update(), gr.DownloadButton(value=None, visible=False)
+    return BATCH_LOADING_HTML, gr.DownloadButton(value=None, visible=False)
+
+
+@gpu
+def run_batch_check(file_path):
+    rows, err = parse_batch_csv(file_path)
+    if err:
+        return _error_html("Batch CSV error", err), gr.DownloadButton(value=None, visible=False)
+
+    table_rows = []
+    csv_rows = []
+    rows_flagged = 0
+    rows_with_mismatch = 0
+    total_sentences = 0
+
+    for idx, item in enumerate(rows, 1):
+        q_val = item["question"]
+        doc_val = item["passages"]
+        ans_val = item["answer"]
+
+        if not (q_val.strip() and doc_val.strip() and ans_val.strip()):
+            status_text = "Missing input"
+            status_badge = "<span class='gc-badge gc-badge-unflagged'>Missing input</span>"
+            sent_count = 0
+            flagged_count = 0
+            mismatch_sent_count = 0
+            max_risk = 0.0
+            ordered_mismatches = []
+        else:
+            scored = _score_sentences(q_val, doc_val, ans_val)
+            sent_count = len(scored)
+            total_sentences += sent_count
+            flagged_count = sum(1 for _, _, bad, _ in scored if bad)
+            mismatch_sent_count = sum(1 for _, _, _, mm in scored if mm)
+            max_risk = max((p for _, p, _, _ in scored), default=0.0)
+            ordered_mismatches = []
+            seen_mm = set()
+            for _, _, _, mm_list in scored:
+                for m in mm_list:
+                    if m not in seen_mm:
+                        seen_mm.add(m)
+                        ordered_mismatches.append(m)
+
+            if flagged_count > 0:
+                rows_flagged += 1
+                status_text = "Needs review"
+                status_badge = "<span class='gc-badge gc-badge-review'>Needs review</span>"
+            else:
+                status_text = "Not flagged"
+                status_badge = "<span class='gc-badge gc-badge-unflagged'>Not flagged</span>"
+
+            if mismatch_sent_count > 0:
+                rows_with_mismatch += 1
+
+        mm_str = "; ".join(ordered_mismatches)
+        mm_html = (
+            f"<span class='gc-badge gc-badge-mismatch'>{html.escape(', '.join(ordered_mismatches))}</span>"
+            if ordered_mismatches else "—"
+        )
+        table_rows.append(
+            "<tr>"
+            f"<td class='num'>{idx}</td>"
+            f"<td>{html.escape(_truncate(q_val))}</td>"
+            f"<td>{html.escape(_truncate(ans_val))}</td>"
+            f"<td>{status_badge}</td>"
+            f"<td class='num'>{flagged_count}/{sent_count}</td>"
+            f"<td class='num'>{max_risk:.2f}</td>"
+            f"<td>{mm_html}</td>"
+            "</tr>"
+        )
+        csv_rows.append([
+            idx,
+            q_val,
+            doc_val,
+            ans_val,
+            status_text,
+            sent_count,
+            flagged_count,
+            f"{max_risk:.4f}",
+            mismatch_sent_count,
+            mm_str,
+        ])
+
+    csv_path = _write_csv(
+        [
+            "row_index",
+            "question",
+            "passages",
+            "answer",
+            "status",
+            "sentences_checked",
+            "sentences_flagged",
+            "max_risk_score",
+            "number_mismatch_sentences",
+            "mismatched_numbers",
+        ],
+        csv_rows,
+        "groundcheck_batch_",
+    )
+
+    review_cls = "gc-stat-card is-alert" if rows_flagged else "gc-stat-card"
+    mismatch_cls = "gc-stat-card is-warn" if rows_with_mismatch else "gc-stat-card"
+    summary_html = (
+        "<div class='gc-sheet'>"
+        "<div class='gc-summary-grid-4'>"
+        f"<div class='gc-stat-card'><div class='gc-stat-top'>{_ICONS['list']}<span class='gc-stat-label'>Rows checked</span></div><span class='gc-stat-value'>{len(rows)}</span></div>"
+        f"<div class='{review_cls}'><div class='gc-stat-top'>{_ICONS['alert']}<span class='gc-stat-label'>Rows needing review</span></div><span class='gc-stat-value'>{rows_flagged}</span></div>"
+        f"<div class='{mismatch_cls}'><div class='gc-stat-top'>{_ICONS['hash']}<span class='gc-stat-label'>Rows with mismatch</span></div><span class='gc-stat-value'>{rows_with_mismatch}</span></div>"
+        f"<div class='gc-stat-card'><div class='gc-stat-top'>{_ICONS['doc']}<span class='gc-stat-label'>Sentences checked</span></div><span class='gc-stat-value'>{total_sentences}</span></div>"
+        "</div>"
+        "<div class='gc-section-head'><h4 class='gc-section-title'>Batch summary</h4></div>"
+        "<div class='gc-table-wrap'>"
+        "<table class='gc-table'>"
+        "<thead><tr><th>#</th><th>Question</th><th>Answer</th><th>Status</th><th>Flagged</th><th>Max score</th><th>Number mismatches</th></tr></thead>"
+        f"<tbody>{''.join(table_rows)}</tbody>"
+        "</table>"
+        "</div>"
+        "<p class='gc-footnote'>Unflagged rows are not guaranteed accurate—always verify important claims against the source passages.</p>"
+        "</div>"
+    )
+    return summary_html, gr.DownloadButton(value=csv_path, visible=True)
+
+
 _BASE_Q = "When is the library open and how many books can I borrow?"
 _BASE_DOC = (
     "The city library is near the central bus stand. It is open from 9 AM to 6 PM on weekdays.\n\n"
@@ -429,7 +896,7 @@ HOW_IT_WORKS_HTML = """
     <div class='gc-flow-step'>
       <span class='gc-step-num'>1</span>
       <h3 class='gc-step-title'>Source + answer</h3>
-      <p class='gc-step-desc'>Takes your question, retrieved source passages, and the AI answer.</p>
+      <p class='gc-step-desc'>Takes your question, retrieved source passages (or top 3 TF-IDF chunks), and the AI answer.</p>
     </div>
     <div class='gc-flow-step'>
       <span class='gc-step-num'>2</span>
@@ -529,6 +996,68 @@ with gr.Blocks(title="GroundCheck") as demo:
 
             btn.click(show_loading, [q, d, a], [out, dl_btn], queue=False).then(
                 run_check, [q, d, a], [out, dl_btn], show_progress="hidden"
+            )
+
+        with gr.Tab("Document"):
+            with gr.Row(elem_classes=["gc-main-row"]):
+                with gr.Column(scale=5, min_width=320, elem_classes=["gc-input-col"]):
+                    doc_file = gr.File(
+                        label="Upload PDF or TXT document",
+                        file_types=[".pdf", ".txt"],
+                        type="filepath",
+                    )
+                    gr.HTML("<p class='gc-file-note'>Text-based PDF or UTF-8 TXT up to 10 MB (max 200 pages).</p>")
+                    doc_q = gr.Textbox(
+                        label="Question",
+                        placeholder="e.g., What is the return policy?",
+                        lines=2,
+                    )
+                    doc_a = gr.Textbox(
+                        label="AI answer",
+                        placeholder="Paste the AI-generated answer to inspect against the document...",
+                        lines=4,
+                    )
+                    doc_btn = gr.Button("Check document", variant="primary", elem_classes=["gc-primary-btn"])
+
+                with gr.Column(scale=6, min_width=340, elem_classes=["gc-report-col"]):
+                    doc_chunks_out = gr.HTML("")
+                    doc_report_out = gr.HTML(DOC_EMPTY_HTML)
+                    doc_dl_btn = gr.DownloadButton(
+                        "Download report",
+                        value=None,
+                        visible=False,
+                        elem_classes=["gc-download-btn"],
+                    )
+
+            doc_btn.click(show_doc_loading, [doc_file, doc_q, doc_a], [doc_chunks_out, doc_report_out, doc_dl_btn], queue=False).then(
+                run_document_check, [doc_file, doc_q, doc_a], [doc_chunks_out, doc_report_out, doc_dl_btn], show_progress="hidden"
+            )
+
+        with gr.Tab("Batch"):
+            with gr.Row(elem_classes=["gc-main-row"]):
+                with gr.Column(scale=4, min_width=300, elem_classes=["gc-input-col"]):
+                    batch_file = gr.File(
+                        label="Upload CSV file",
+                        file_types=[".csv"],
+                        type="filepath",
+                    )
+                    gr.HTML(
+                        "<p class='gc-file-note'>Required columns: <code>question</code>, <code>passages</code>, "
+                        "<code>answer</code>. Maximum 100 rows (5 MB).</p>"
+                    )
+                    batch_btn = gr.Button("Run batch check", variant="primary", elem_classes=["gc-primary-btn"])
+
+                with gr.Column(scale=7, min_width=360, elem_classes=["gc-report-col"]):
+                    batch_out = gr.HTML(BATCH_EMPTY_HTML)
+                    batch_dl_btn = gr.DownloadButton(
+                        "Download batch CSV",
+                        value=None,
+                        visible=False,
+                        elem_classes=["gc-download-btn"],
+                    )
+
+            batch_btn.click(show_batch_loading, [batch_file], [batch_out, batch_dl_btn], queue=False).then(
+                run_batch_check, [batch_file], [batch_out, batch_dl_btn], show_progress="hidden"
             )
 
         with gr.Tab("Performance"):

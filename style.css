@@ -847,17 +847,19 @@ gradio-app,
 .gc-flow-grid {
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: 12px;
+  gap: 18px;
   margin-bottom: 24px;
 }
 
 @media (max-width: 920px) {
   .gc-flow-grid {
     grid-template-columns: 1fr;
+    gap: 12px;
   }
 }
 
 .gc-flow-step {
+  position: relative;
   background: var(--gc-surface-alt);
   border: 1px solid var(--gc-border);
   border-radius: 12px;
@@ -865,6 +867,106 @@ gradio-app,
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+@media (min-width: 921px) {
+  .gc-flow-step:not(:last-child)::after {
+    content: "→";
+    position: absolute;
+    right: -15px;
+    top: 50%;
+    transform: translateY(-50%);
+    font-size: 1rem;
+    font-weight: 700;
+    color: var(--gc-accent);
+  }
+}
+
+/* Document chunks & Batch table */
+.gc-chunks-box {
+  background: var(--gc-surface);
+  border: 1px solid var(--gc-border);
+  border-radius: 14px;
+  padding: 18px 20px;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05);
+}
+
+.gc-chunk-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.gc-chunk-item {
+  background: var(--gc-surface-alt);
+  border: 1px solid var(--gc-border);
+  border-left: 3px solid var(--gc-accent);
+  border-radius: 9px;
+  padding: 11px 13px;
+}
+
+.gc-chunk-meta {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: var(--gc-accent) !important;
+  margin-bottom: 5px;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.gc-chunk-score {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  color: var(--gc-text-muted) !important;
+  font-weight: 600;
+}
+
+.gc-chunk-text {
+  margin: 0;
+  font-size: 0.9rem;
+  line-height: 1.55;
+  color: var(--gc-text) !important;
+  white-space: pre-wrap;
+}
+
+.gc-table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--gc-border);
+  border-radius: 10px;
+}
+
+.gc-table-wrap .gc-table {
+  border: none;
+  border-radius: 0;
+}
+
+.gc-summary-grid-4 {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 20px;
+}
+
+@media (max-width: 720px) {
+  .gc-summary-grid-4 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 460px) {
+  .gc-summary-grid-4 {
+    grid-template-columns: 1fr;
+  }
+}
+
+.gc-file-note {
+  margin: 6px 0 0 !important;
+  font-size: 0.82rem !important;
+  color: var(--gc-text-muted) !important;
 }
 
 .gc-step-num {

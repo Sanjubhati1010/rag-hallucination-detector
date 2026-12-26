@@ -1,3 +1,6 @@
 torch
 transformers>=4.48
 nltk
+gradio
+pypdf
+scikit-learn
