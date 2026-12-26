@@ -123,40 +123,38 @@ BATCH_EMPTY_HTML = (
     "</div>"
 )
 
-LOADING_HTML = (
-    "<div class='gc-state-box' role='status' aria-live='polite'>"
-    "<div class='gc-loading-row'>"
-    "<span class='gc-spinner' aria-hidden='true'></span>"
-    "<div>"
-    "<p class='gc-state-title'>Checking answer…</p>"
-    "<p class='gc-state-desc'>Scoring each sentence against your source passages and checking numbers.</p>"
-    "</div>"
-    "</div>"
-    "</div>"
+def _loading_html(title, desc):
+    return (
+        "<div class='gc-state-box' role='status' aria-live='polite'>"
+        "<div class='gc-loading-row'>"
+        "<span class='gc-spinner' aria-hidden='true'></span>"
+        "<div>"
+        f"<p class='gc-state-title'>{html.escape(title)}</p>"
+        f"<p class='gc-state-desc'>{html.escape(desc)}</p>"
+        "</div>"
+        "</div>"
+        "<div class='gc-scan-loader' aria-hidden='true'>"
+        "<div class='gc-scan-sweep'></div>"
+        "<div class='gc-scan-line w-85'></div>"
+        "<div class='gc-scan-line w-65'></div>"
+        "</div>"
+        "</div>"
+    )
+
+
+LOADING_HTML = _loading_html(
+    "Checking answer…",
+    "Scoring each sentence against your source passages and checking numbers.",
 )
 
-DOC_LOADING_HTML = (
-    "<div class='gc-state-box' role='status' aria-live='polite'>"
-    "<div class='gc-loading-row'>"
-    "<span class='gc-spinner' aria-hidden='true'></span>"
-    "<div>"
-    "<p class='gc-state-title'>Reading document and checking answer…</p>"
-    "<p class='gc-state-desc'>Splitting text into chunks, picking top 3 with TF-IDF, and scoring each sentence.</p>"
-    "</div>"
-    "</div>"
-    "</div>"
+DOC_LOADING_HTML = _loading_html(
+    "Reading document and checking answer…",
+    "Splitting text into chunks, picking top 3 with TF-IDF, and scoring each sentence.",
 )
 
-BATCH_LOADING_HTML = (
-    "<div class='gc-state-box' role='status' aria-live='polite'>"
-    "<div class='gc-loading-row'>"
-    "<span class='gc-spinner' aria-hidden='true'></span>"
-    "<div>"
-    "<p class='gc-state-title'>Running batch check…</p>"
-    "<p class='gc-state-desc'>Checking all rows in your CSV and preparing the downloadable summary.</p>"
-    "</div>"
-    "</div>"
-    "</div>"
+BATCH_LOADING_HTML = _loading_html(
+    "Running batch check…",
+    "Checking all rows in your CSV and preparing the downloadable summary.",
 )
 
 
@@ -932,6 +930,74 @@ HOW_IT_WORKS_HTML = """
 """
 
 
+HERO_HTML = """
+<section class='gc-hero'>
+  <div class='gc-hero-grid'>
+    <div class='gc-hero-copy'>
+      <h2 class='gc-hero-title'>Does your AI answer stick to the source?</h2>
+      <p class='gc-hero-desc'>
+        Check AI-generated answers sentence by sentence against your passages, spot mismatched numbers,
+        and inspect the closest text in your source before relying on an answer.
+      </p>
+      <a href='#gc-inputs' class='gc-hero-cta'>
+        <span>Start checking</span>
+        <svg width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round' aria-hidden='true'>
+          <path d='M12 5v14M19 12l-7 7-7-7'/>
+        </svg>
+      </a>
+    </div>
+    <div class='gc-hero-visual' aria-hidden='true'>
+      <div class='gc-illus-card'>
+        <div class='gc-illus-top'>
+          <span class='gc-illus-caption'>Sentence scan preview</span>
+          <span class='gc-illus-badge'>Illustration</span>
+        </div>
+        <div class='gc-demo-source'>
+          <span class='gc-demo-mini-label'>Source</span>
+          <p class='gc-demo-mini-text'>Open 9 AM to 6 PM on weekdays. Limit: three books.</p>
+        </div>
+        <div class='gc-demo-answer'>
+          <span class='gc-demo-mini-label'>Answer</span>
+          <div class='gc-scan-beam'></div>
+          <div class='gc-demo-sent gc-demo-sent-ok'>
+            <span>Open 9 AM to 6 PM on weekdays.</span>
+            <span class='gc-demo-tag'>Not flagged</span>
+          </div>
+          <div class='gc-demo-sent gc-demo-sent-flag'>
+            <span>It also has a free rooftop cafe.</span>
+            <span class='gc-demo-tag'>Needs review</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+<div class='gc-steps-strip'>
+  <div class='gc-step-card'>
+    <span class='gc-step-num'>1</span>
+    <div>
+      <p class='gc-step-card-title'>Paste source</p>
+      <p class='gc-step-card-desc'>Add your passages, upload a PDF/TXT, or load a CSV batch.</p>
+    </div>
+  </div>
+  <div class='gc-step-card'>
+    <span class='gc-step-num'>2</span>
+    <div>
+      <p class='gc-step-card-title'>Paste answer</p>
+      <p class='gc-step-card-desc'>Drop in the AI response you want to inspect sentence by sentence.</p>
+    </div>
+  </div>
+  <div class='gc-step-card'>
+    <span class='gc-step-num'>3</span>
+    <div>
+      <p class='gc-step-card-title'>Review flags</p>
+      <p class='gc-step-card-desc'>Inspect risk scores, mismatched numbers, and closest source text.</p>
+    </div>
+  </div>
+</div>
+"""
+
+
 with gr.Blocks(title="GroundCheck") as demo:
     gr.HTML(
         "<header class='gc-header'>"
@@ -945,11 +1011,12 @@ with gr.Blocks(title="GroundCheck") as demo:
         f"<span class='gc-header-pill'>{_ICONS['sparkles']} Sentence + Number Check</span>"
         "</header>"
     )
+    gr.HTML(HERO_HTML)
 
     with gr.Tabs(elem_classes=["gc-tabs"]):
         with gr.Tab("Check answer"):
             with gr.Row(elem_classes=["gc-main-row"]):
-                with gr.Column(scale=5, min_width=320, elem_classes=["gc-input-col"]):
+                with gr.Column(scale=5, min_width=320, elem_id="gc-inputs", elem_classes=["gc-input-col"]):
                     q = gr.Textbox(
                         label="Question",
                         placeholder="e.g., When is the library open?",
