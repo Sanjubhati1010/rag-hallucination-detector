@@ -317,7 +317,8 @@ def _analyze(question, document, answer):
     mismatch_sentences = 0
 
     for idx, (sentence, p, bad, mismatches) in enumerate(scored, 1):
-        flagged += int(bad)
+        needs_review = bool(bad or mismatches)
+        flagged += int(needs_review)
         if mismatches:
             mismatch_sentences += 1
 
@@ -331,10 +332,10 @@ def _analyze(question, document, answer):
         else:
             marked.append(sent_html)
 
-        status_text = "Needs review" if bad else "Not flagged"
+        status_text = "Needs review" if needs_review else "Not flagged"
         status_badge = (
             "<span class='gc-badge gc-badge-review'>Needs review</span>"
-            if bad else
+            if needs_review else
             "<span class='gc-badge gc-badge-unflagged'>Not flagged</span>"
         )
         mismatch_badge = ""
@@ -718,7 +719,7 @@ def run_batch_check(file_path):
             scored = _score_sentences(q_val, doc_val, ans_val)
             sent_count = len(scored)
             total_sentences += sent_count
-            flagged_count = sum(1 for _, _, bad, _ in scored if bad)
+            flagged_count = sum(1 for _, _, bad, mm in scored if bad or mm)
             mismatch_sent_count = sum(1 for _, _, _, mm in scored if mm)
             max_risk = max((p for _, p, _, _ in scored), default=0.0)
             ordered_mismatches = []
